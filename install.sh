@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly VERSION="2.1.2"
+readonly VERSION="2.1.3"
 readonly PROJECT_NAME="Marzban & PasarGuard Wildcard SSL"
 readonly SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 
@@ -17,6 +17,7 @@ readonly CRON_FILE="${WSSL_CRON_FILE:-/etc/cron.d/marzban-wildcard-ssl}"
 readonly LOGROTATE_FILE="${WSSL_LOGROTATE_FILE:-/etc/logrotate.d/marzban-wildcard-ssl}"
 readonly LOG_FILE="${WSSL_LOG_FILE:-/var/log/marzban-wildcard-ssl.log}"
 readonly LOCK_FILE="${WSSL_LOCK_FILE:-/run/lock/marzban-wildcard-ssl.lock}"
+readonly STAGING_DIR="${DATA_DIR}/acme"
 readonly ACME_HOME="${WSSL_ACME_HOME:-/root/.acme.sh}"
 readonly ACME_BIN="${WSSL_ACME_BIN:-${ACME_HOME}/acme.sh}"
 
@@ -34,6 +35,7 @@ CF_TOKEN=""
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
 DOMAINS=()
+DEPLOYED=0
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   readonly C_RESET=$'\033[0m'
@@ -97,10 +99,6 @@ tr_text() {
       fa="در حال بررسی یا صدور گواهی از Let's Encrypt؛ این مرحله ممکن است چند دقیقه طول بکشد..."
       en="Checking or issuing the Let's Encrypt certificate; this may take a few minutes..."
       ;;
-    cert_ready)
-      fa="گواهی معتبر با موفقیت آماده شد."
-      en="A valid certificate is ready."
-      ;;
     cert_unchanged)
       fa="گواهی هنوز معتبر است و تغییری نکرد؛ نیازی به ری‌استارت پنل نیست."
       en="The certificate is still valid and unchanged; no panel restart is needed."
@@ -132,10 +130,6 @@ tr_text() {
     another_operation)
       fa="یک عملیات دیگر مربوط به گواهی در حال اجرا است."
       en="Another certificate operation is already running."
-      ;;
-    cron_start_failed)
-      fa="cron نصب شد، اما اجرای خودکار سرویس آن ناموفق بود."
-      en="cron was installed, but its service could not be started automatically."
       ;;
     acme_download_failed)
       fa="دانلود acme.sh ناموفق بود. اتصال اینترنت سرور را بررسی کنید."
@@ -172,6 +166,22 @@ tr_text() {
     invalid_email)
       fa="آدرس ایمیل معتبر نیست."
       en="The email address is not valid."
+      ;;
+    cloudflare_permissions)
+      fa="برای همه دامنه‌ها توکن کلادفلر با دسترسی Zone DNS Edit و Zone Read بسازید."
+      en="Create a Cloudflare token with Zone DNS Edit and Zone Read for all selected zones."
+      ;;
+    interactive_required)
+      fa="برای نصب اولیه، اسکریپت را در ترمینال اجرا کنید. تمدید خودکار به تنظیمات ذخیره‌شده نیاز دارد."
+      en="Run initial setup in a terminal. Automatic renewal requires saved settings."
+      ;;
+    cron_inactive)
+      fa="سرویس cron فعال نیست. آن را راه‌اندازی کنید و دوباره نصب را اجرا کنید."
+      en="The cron service is inactive. Start it and run setup again."
+      ;;
+    renewal_complete)
+      fa="گواهی روی پنل‌های انتخاب‌شده اعمال شد."
+      en="The certificate was applied to the selected panels."
       ;;
     cloudflare_token_prompt)
       fa="توکن API کلادفلر (هنگام تایپ نمایش داده نمی‌شود)"
@@ -289,10 +299,6 @@ tr_text() {
       fa="گواهی و کلید خصوصی دانلودشده معتبر یا منطبق نیستند."
       en="The downloaded certificate and private key are invalid or do not match."
       ;;
-    cert_read_failed)
-      fa="خواندن گواهی نصب‌شده ناموفق بود."
-      en="Could not read the installed certificate."
-      ;;
     acme_deploy_failed)
       fa="acme.sh نتوانست گواهی را نصب یا اعمال کند."
       en="acme.sh could not install or deploy the certificate."
@@ -300,10 +306,6 @@ tr_text() {
     acme_missing)
       fa="فایل اجرایی acme.sh پیدا نشد."
       en="The acme.sh executable was not found."
-      ;;
-    forced_renew_failed)
-      fa="تمدید اجباری گواهی ناموفق بود."
-      en="Forced certificate renewal failed."
       ;;
     certificate_label)
       fa="گواهی"
@@ -407,8 +409,6 @@ tr_format() {
     fa:deploy_failures) printf '%s عملیات نصب یا ری‌استارت پنل نیاز به بررسی دارد.' "$1" ;;
     en:certificate_path) printf '%s: %s' "$(tr_text certificate_label)" "$1" ;;
     fa:certificate_path) printf '%s: %s' "$(tr_text certificate_label)" "$1" ;;
-    en:renew_failed) printf 'acme.sh renewal failed with exit code %s.' "$1" ;;
-    fa:renew_failed) printf 'تمدید گواهی توسط acme.sh با کد %s ناموفق بود.' "$1" ;;
     en:unknown_option) printf 'Unknown option: %s' "$1" ;;
     fa:unknown_option) printf 'گزینه ناشناخته: %s' "$1" ;;
     en:telegram_setup_complete) printf 'Certificate setup completed for %s.' "$1" ;;
@@ -549,8 +549,10 @@ print_help() {
 Marzban & PasarGuard Wildcard SSL
 
 روش استفاده:
+  sudo bash install.sh --upgrade       ارتقا با تنظیمات ذخیره‌شده
   sudo bash install.sh                 راه‌اندازی یا تنظیم مجدد
   sudo marzban-wildcard-ssl --renew    بررسی تمدید گواهی
+  sudo marzban-wildcard-ssl --force-renew  تمدید اجباری گواهی
   sudo marzban-wildcard-ssl --deploy   نصب مجدد گواهی فعلی
   sudo marzban-wildcard-ssl --status   نمایش تنظیمات و وضعیت گواهی
   marzban-wildcard-ssl --help          نمایش راهنما
@@ -570,8 +572,10 @@ EOF
 Marzban & PasarGuard Wildcard SSL
 
 Usage:
+  sudo bash install.sh --upgrade    Upgrade using saved settings
   sudo bash install.sh              Interactive setup or reconfiguration
   sudo marzban-wildcard-ssl --renew Run a non-interactive renewal check
+  sudo marzban-wildcard-ssl --force-renew Force renewal
   sudo marzban-wildcard-ssl --deploy Re-deploy the current certificate
   sudo marzban-wildcard-ssl --status Show configuration and certificate status
   marzban-wildcard-ssl --help       Show this help
@@ -600,11 +604,10 @@ require_root() {
 acquire_lock() {
   mkdir -p "$(dirname "$LOCK_FILE")"
 
-  if command -v flock >/dev/null 2>&1; then
-    exec 9>"$LOCK_FILE"
-    if ! flock -n 9; then
-      die "$(tr_text another_operation)"
-    fi
+  command -v flock >/dev/null 2>&1 || die "$(tr_format missing_packages util-linux)"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    die "$(tr_text another_operation)"
   fi
 }
 
@@ -614,7 +617,7 @@ choose_language() {
   printf '%sSelect language / زبان را انتخاب کنید%s\n\n' "$C_BOLD" "$C_RESET"
   printf '    1) فارسی\n'
   printf '    2) English\n\n'
-  read -r -p 'Choice / انتخاب [1]: ' choice
+  read -r -p 'Choice / انتخاب [1]: ' choice || die "$(tr_text interactive_required)"
 
   case "${choice:-1}" in
     1) LANGUAGE="fa" ;;
@@ -636,6 +639,8 @@ ensure_dependencies() {
   command_exists curl || packages+=("curl")
   command_exists openssl || packages+=("openssl")
   command_exists crontab || packages+=("cron")
+  command_exists flock || packages+=("util-linux")
+  command_exists timeout || packages+=("coreutils")
 
   if ((${#packages[@]} == 0)); then
     return 0
@@ -649,32 +654,44 @@ ensure_dependencies() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y ca-certificates "${packages[@]}"
+}
 
-  if [[ " ${packages[*]} " == *" cron "* ]] && command_exists systemctl; then
-    systemctl enable --now cron >/dev/null 2>&1 || warn "$(tr_text cron_start_failed)"
+ensure_cron_running() {
+  if command_exists systemctl && [[ -d /run/systemd/system ]]; then
+    systemctl is-active --quiet cron || systemctl enable --now cron ||
+      die "$(tr_text cron_inactive)"
+    systemctl is-active --quiet cron || die "$(tr_text cron_inactive)"
+    systemctl is-enabled --quiet cron || systemctl enable cron || die "$(tr_text cron_inactive)"
+  elif command_exists service; then
+    service cron status >/dev/null 2>&1 || service cron start || die "$(tr_text cron_inactive)"
+  else
+    die "$(tr_text cron_inactive)"
   fi
+}
+
+run_acme() {
+  CF_Token="$CF_TOKEN" "$ACME_BIN" --home "$ACME_HOME" "$@"
 }
 
 install_acme() {
   local installer=""
 
-  if [[ -x "$ACME_BIN" ]]; then
-    return 0
-  fi
-
-  info "$(tr_text acme_install)"
-  installer="$(mktemp)"
-  if ! curl --fail --silent --show-error --location https://get.acme.sh -o "$installer"; then
+  if [[ ! -x "$ACME_BIN" ]]; then
+    info "$(tr_text acme_install)"
+    installer="$(mktemp)"
+    if ! curl --fail --silent --show-error --location https://get.acme.sh -o "$installer"; then
+      rm -f "$installer"
+      die "$(tr_text acme_download_failed)"
+    fi
+    if ! sh "$installer" "email=${ACME_EMAIL}" --home "$ACME_HOME" --nocron --noprofile; then
+      rm -f "$installer"
+      die "$(tr_text acme_install_failed)"
+    fi
     rm -f "$installer"
-    die "$(tr_text acme_download_failed)"
+    [[ -x "$ACME_BIN" ]] || die "$(tr_text acme_install_failed)"
   fi
-
-  sh "$installer" "email=${ACME_EMAIL}" --home "$ACME_HOME" --nocron
-  rm -f "$installer"
-
-  [[ -x "$ACME_BIN" ]] || die "$(tr_text acme_install_failed)"
-  "$ACME_BIN" --set-default-ca --server letsencrypt
-  "$ACME_BIN" --register-account --server letsencrypt -m "$ACME_EMAIL" >/dev/null 2>&1 || true
+  run_acme --register-account --server letsencrypt -m "$ACME_EMAIL" ||
+    die "$(tr_text acme_install_failed)"
 }
 
 normalize_domain() {
@@ -820,6 +837,7 @@ prompt_email() {
 }
 
 prompt_cloudflare_token() {
+  printf '%s\n' "$(tr_text cloudflare_permissions)"
   while true; do
     printf '%s: ' "$(tr_text cloudflare_token_prompt)"
     IFS= read -r -s CF_TOKEN
@@ -827,7 +845,7 @@ prompt_cloudflare_token() {
     CF_TOKEN="${CF_TOKEN//$'\r'/}"
     CF_TOKEN="${CF_TOKEN//$'\n'/}"
 
-    if [[ ${#CF_TOKEN} -ge 20 ]]; then
+    if [[ "$CF_TOKEN" =~ ^[A-Za-z0-9_-]{20,}$ ]]; then
       break
     fi
     warn "$(tr_text token_too_short)"
@@ -846,7 +864,8 @@ prompt_domains() {
   while true; do
     read -r -p "$(tr_text domain_count_prompt) [1]: " count
     count="${count:-1}"
-    if [[ "$count" =~ ^[0-9]+$ ]] && ((count >= 1 && count <= 50)); then
+    if [[ "$count" =~ ^[0-9]{1,2}$ ]] && ((10#$count >= 1 && 10#$count <= 50)); then
+      count=$((10#$count))
       break
     fi
     warn "$(tr_text invalid_domain_count)"
@@ -1012,6 +1031,10 @@ load_config() {
 
   IFS=',' read -r -a DOMAINS <<< "$domain_csv"
   validate_loaded_domains
+  case "$PANEL_SELECTION" in
+    marzban|pasarguard|marzban,pasarguard) ;;
+    *) die "$(tr_text config_damaged)" ;;
+  esac
 }
 
 validate_loaded_domains() {
@@ -1026,7 +1049,7 @@ validate_loaded_domains() {
 install_self() {
   local source_path="$SCRIPT_SOURCE"
   local downloaded_file=""
-local source_url="https://raw.githubusercontent.com/ExPLoSiVe1988/Marzban-Wildcard-SSL/main/install.sh"
+  local source_url="https://raw.githubusercontent.com/ExPLoSiVe1988/Marzban-Wildcard-SSL/main/install.sh"
 
   if [[ "$source_path" != /* ]]; then
     source_path="$(pwd)/$source_path"
@@ -1040,6 +1063,10 @@ local source_url="https://raw.githubusercontent.com/ExPLoSiVe1988/Marzban-Wildca
       die "$(tr_text self_copy_failed)"
     fi
 
+    if ! grep -Fxq "readonly VERSION=\"$VERSION\"" "$downloaded_file"; then
+      rm -f "$downloaded_file"
+      die "$(tr_text self_copy_failed)"
+    fi
     source_path="$downloaded_file"
   fi
 
@@ -1048,7 +1075,7 @@ local source_url="https://raw.githubusercontent.com/ExPLoSiVe1988/Marzban-Wildca
     die "$(tr_text self_copy_failed)"
   fi
 
-  atomic_copy "$source_path" "$INSTALLED_SCRIPT" 0755
+  atomic_copy "$source_path" "$INSTALLED_SCRIPT" 0755 || die "$(tr_text self_copy_failed)"
 
   [[ -z "$downloaded_file" ]] || rm -f "$downloaded_file"
 }
@@ -1063,8 +1090,11 @@ install_cron() {
   {
     printf 'SHELL=/bin/bash\n'
     printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
-    printf '17 3 * * * root WSSL_CRON_RUN=1 %s --renew >> %s 2>&1\n' "$INSTALLED_SCRIPT" "$LOG_FILE"
+    printf 'HOME=/root\n'
+    printf '17 3 * * * root WSSL_CRON_RUN=1 %q --renew >> %q 2>&1\n' "$INSTALLED_SCRIPT" "$LOG_FILE"
   } > "$tmp"
+  touch "$LOG_FILE"
+  chmod 600 "$LOG_FILE"
   chmod 644 "$tmp"
   mv -f "$tmp" "$CRON_FILE"
   success "$(tr_text cron_installed)"
@@ -1084,10 +1114,27 @@ remove_legacy_cron() {
     return 0
   fi
 
-  if ! awk '
-    index($0, "/root/install.sh") && index($0, "/var/log/ssl_renew.log") { found = 1 }
+  # Only migrate active jobs identifiable as this project's installer or renewal.
+  if ! awk -v installed="$INSTALLED_SCRIPT" -v log_path="$LOG_FILE" '
+    /^[[:space:]]*#/ { print; next }
+    {
+      job = $0
+      if (!sub(/^[[:space:]]*(@[[:alpha:]]+|([^[:space:]=]+[[:space:]]+){4}[^[:space:]=]+)[[:space:]]+/, "", job)) {
+        print
+        next
+      }
+      sub(/^(env[[:space:]]+)?(WSSL_CRON_RUN=1[[:space:]]+)?((\/usr\/bin\/|\/bin\/)?bash[[:space:]]+)?/, "", job)
+      if (index(job, installed) == 1 ||
+          (index(job, "/root/install.sh") == 1 && (index(job, "/var/log/ssl_renew.log") || (log_path ~ /^\// && index(job, log_path)))) ||
+          (job ~ /^(curl|wget|<[(]curl|<[(]wget|sh[[:space:]]+<)/ &&
+            tolower(job) ~ /explosive1988\/marzban-wildcard-ssl\/.*install[.]sh/)) {
+        found = 1
+        next
+      }
+      print
+    }
     END { exit !found }
-  ' "$current"; then
+  ' "$current" > "$filtered"; then
     rm -f "$current" "$filtered"
     return 0
   fi
@@ -1095,7 +1142,6 @@ remove_legacy_cron() {
   backup="${CONFIG_DIR}/legacy-root-crontab.backup.$(date '+%Y%m%d-%H%M%S')"
   cp "$current" "$backup"
   chmod 600 "$backup"
-  awk '!(index($0, "/root/install.sh") && index($0, "/var/log/ssl_renew.log"))' "$current" > "$filtered"
   crontab "$filtered"
   rm -f "$current" "$filtered"
   success "$(tr_format legacy_removed "$backup")"
@@ -1123,108 +1169,98 @@ install_log_rotation() {
   mv -f "$tmp" "$LOGROTATE_FILE"
 }
 
-certificate_fingerprint() {
-  local cert_file="$1"
-  [[ -s "$cert_file" ]] || return 0
-  openssl x509 -in "$cert_file" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2-
-}
-
 verify_certificate_and_key() {
+  local cert_file="${1:-$MASTER_CERT_FILE}"
+  local key_file="${2:-$MASTER_KEY_FILE}"
   local cert_public=""
   local key_public=""
 
-  [[ -s "$MASTER_CERT_FILE" && -s "$MASTER_KEY_FILE" ]] || return 1
-  openssl x509 -in "$MASTER_CERT_FILE" -noout >/dev/null 2>&1 || return 1
-  openssl pkey -in "$MASTER_KEY_FILE" -noout >/dev/null 2>&1 || return 1
+  [[ -s "$cert_file" && -s "$key_file" ]] || return 1
+  openssl x509 -in "$cert_file" -noout -checkend 0 >/dev/null 2>&1 || return 1
+  openssl pkey -in "$key_file" -noout >/dev/null 2>&1 || return 1
 
   cert_public="$(
-    openssl x509 -in "$MASTER_CERT_FILE" -pubkey -noout 2>/dev/null |
+    openssl x509 -in "$cert_file" -pubkey -noout 2>/dev/null |
       openssl pkey -pubin -outform DER 2>/dev/null |
       openssl dgst -sha256 2>/dev/null
-  )"
+  )" || return 1
   key_public="$(
-    openssl pkey -in "$MASTER_KEY_FILE" -pubout -outform DER 2>/dev/null |
+    openssl pkey -in "$key_file" -pubout -outform DER 2>/dev/null |
       openssl dgst -sha256 2>/dev/null
-  )"
+  )" || return 1
 
   [[ -n "$cert_public" && "$cert_public" == "$key_public" ]]
 }
 
 certificate_has_dns_name() {
   local name="$1"
+  local cert_file="$2"
 
-  openssl x509 -in "$MASTER_CERT_FILE" -noout -ext subjectAltName 2>/dev/null |
+  openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null |
     tr ',' '\n' |
     sed -n 's/^[[:space:]]*//; /^DNS:/p' |
     grep -Fqx "DNS:${name}"
 }
 
 verify_certificate_domains() {
+  local cert_file="${1:-$MASTER_CERT_FILE}"
   local domain=""
 
   for domain in "${DOMAINS[@]}"; do
-    certificate_has_dns_name "$domain" || return 1
-    certificate_has_dns_name "*.${domain}" || return 1
+    certificate_has_dns_name "$domain" "$cert_file" || return 1
+    certificate_has_dns_name "*.${domain}" "$cert_file" || return 1
   done
 }
 
-issue_or_check_certificate() {
-  local force="${1:-0}"
+request_certificate() {
+  local mode="$1" domain rc=0
   local main_domain="${DOMAINS[0]}"
-  local old_fingerprint=""
-  local new_fingerprint=""
-  local rc=0
-  local domain=""
-  local acme_args=()
-  local reload_command=""
+  local args=()
 
-  old_fingerprint="$(certificate_fingerprint "$MASTER_CERT_FILE")"
-  export CF_Token="$CF_TOKEN"
-
-  acme_args=(--issue --server letsencrypt --dns dns_cf --keylength ec-384)
-  for domain in "${DOMAINS[@]}"; do
-    acme_args+=(-d "$domain" -d "*.${domain}")
-  done
-  ((force == 1)) && acme_args+=(--force)
+  if [[ "$mode" == setup || ! -s "$ACME_HOME/${main_domain}_ecc/${main_domain}.conf" ]]; then
+    args=(--issue --dns dns_cf --keylength ec-384)
+    for domain in "${DOMAINS[@]}"; do
+      args+=(-d "$domain" -d "*.${domain}")
+    done
+  else
+    args=(--renew -d "$main_domain" --ecc)
+  fi
+  if [[ "$mode" == force ]]; then
+    args+=(--force)
+  fi
 
   info "$(tr_text cert_request)"
-  set +e
-  "$ACME_BIN" "${acme_args[@]}"
-  rc=$?
-  set -e
+  # Older installations have an acme.sh hook that invokes this script recursively.
+  WSSL_MANAGED_ACME=1 run_acme "${args[@]}" --server letsencrypt || rc=$?
+  case "$rc" in
+    0|2) ;;
+    *) die "$(tr_format acme_issue_failed "$rc" "$LOG_FILE")" ;;
+  esac
 
-  if ((rc != 0 && rc != 2)); then
-    die "$(tr_format acme_issue_failed "$rc" "$LOG_FILE")"
+  # acme.sh manages its own output files. Publish only a validated pair.
+  local cert="$STAGING_DIR/fullchain.pem" key="$STAGING_DIR/key.pem"
+  mkdir -p "$STAGING_DIR"
+  if [[ "$mode" == setup || "$rc" == 0 ]] || ! verify_certificate_and_key "$cert" "$key" ||
+     ! verify_certificate_domains "$cert"; then
+    run_acme --install-cert -d "$main_domain" --ecc --key-file "$key" \
+      --fullchain-file "$cert" --reloadcmd ':' || die "$(tr_text acme_deploy_failed)"
   fi
 
-  mkdir -p "$DATA_DIR"
-  printf -v reload_command 'WSSL_SKIP_LOCK=1 %q --deploy' "$INSTALLED_SCRIPT"
-  if ! "$ACME_BIN" --install-cert -d "$main_domain" --ecc \
-    --key-file "$MASTER_KEY_FILE" \
-    --fullchain-file "$MASTER_CERT_FILE" \
-    --reloadcmd "$reload_command"; then
-    die "$(tr_text acme_deploy_failed)"
+  verify_certificate_and_key "$cert" "$key" || die "$(tr_text cert_invalid)"
+  verify_certificate_domains "$cert" || die "$(tr_text cert_domains_missing)"
+  if ! cmp -s "$key" "$MASTER_KEY_FILE"; then
+    atomic_copy "$key" "$MASTER_KEY_FILE" 0600 || die "$(tr_text acme_deploy_failed)"
   fi
-  chmod 600 "$MASTER_KEY_FILE"
-  chmod 644 "$MASTER_CERT_FILE"
-
-  verify_certificate_and_key || die "$(tr_text cert_invalid)"
-  verify_certificate_domains || die "$(tr_text cert_domains_missing)"
-  new_fingerprint="$(certificate_fingerprint "$MASTER_CERT_FILE")"
-  [[ -n "$new_fingerprint" ]] || die "$(tr_text cert_read_failed)"
-
-  success "$(tr_text cert_ready)"
-  if [[ "$old_fingerprint" == "$new_fingerprint" && -n "$old_fingerprint" ]]; then
-    return 10
+  if ! cmp -s "$cert" "$MASTER_CERT_FILE"; then
+    atomic_copy "$cert" "$MASTER_CERT_FILE" 0644 || die "$(tr_text acme_deploy_failed)"
   fi
-  return 0
 }
 
 backup_env_file() {
   local env_file="$1"
   local backup_file=""
   backup_file="${env_file}.backup.$(date '+%Y%m%d-%H%M%S')"
-  cp -a "$env_file" "$backup_file"
+  cp -a "$env_file" "$backup_file" || return 1
   printf '%s' "$backup_file"
 }
 
@@ -1234,7 +1270,7 @@ update_env_value() {
   local value="$3"
   local temp_file=""
 
-  temp_file="$(mktemp "${env_file}.tmp.XXXXXX")"
+  temp_file="$(mktemp "${env_file}.tmp.XXXXXX")" || return 1
   awk -v wanted_key="$key" -v wanted_value="$value" '
     BEGIN { replaced = 0 }
     {
@@ -1254,10 +1290,10 @@ update_env_value() {
         print wanted_key " = \"" wanted_value "\""
       }
     }
-  ' "$env_file" > "$temp_file"
+  ' "$env_file" > "$temp_file" || return 1
 
-  chown --reference="$env_file" "$temp_file"
-  chmod --reference="$env_file" "$temp_file"
+  chown --reference="$env_file" "$temp_file" || return 1
+  chmod --reference="$env_file" "$temp_file" || return 1
   mv -f "$temp_file" "$env_file"
 }
 
@@ -1269,9 +1305,9 @@ atomic_copy() {
   local temp_file=""
 
   destination_dir="$(dirname "$destination_file")"
-  mkdir -p "$destination_dir"
-  temp_file="$(mktemp "${destination_dir}/.$(basename "$destination_file").tmp.XXXXXX")"
-  install -m "$mode" "$source_file" "$temp_file"
+  mkdir -p "$destination_dir" || return 1
+  temp_file="$(mktemp "${destination_dir}/.$(basename "$destination_file").tmp.XXXXXX")" || return 1
+  install -m "$mode" "$source_file" "$temp_file" || return 1
   mv -f "$temp_file" "$destination_file"
 }
 
@@ -1282,22 +1318,22 @@ restart_panel() {
   case "$panel" in
     marzban)
       label="Marzban"
-      if command_exists marzban && marzban restart; then
+      if command_exists marzban && timeout -k 10s 120s marzban restart --no-logs </dev/null; then
         success "$(tr_format panel_restarted "$label")"
         return 0
       fi
-      if command_exists systemctl && systemctl restart marzban; then
+      if command_exists systemctl && timeout -k 10s 120s systemctl restart marzban; then
         success "$(tr_format panel_restarted "$label")"
         return 0
       fi
       ;;
     pasarguard)
       label="PasarGuard"
-      if command_exists pasarguard && pasarguard restart --no-logs; then
+      if command_exists pasarguard && timeout -k 10s 120s pasarguard restart --no-logs </dev/null; then
         success "$(tr_format panel_restarted "$label")"
         return 0
       fi
-      if command_exists systemctl && systemctl restart pasarguard; then
+      if command_exists systemctl && timeout -k 10s 120s systemctl restart pasarguard; then
         success "$(tr_format panel_restarted "$label")"
         return 0
       fi
@@ -1340,16 +1376,37 @@ deploy_to_panel() {
     return 1
   fi
 
-  atomic_copy "$MASTER_CERT_FILE" "$cert_file" 0644
-  atomic_copy "$MASTER_KEY_FILE" "$key_file" 0600
+  local applied="$DATA_DIR/${panel}.applied"
+  local fingerprint
+  fingerprint="$(openssl x509 -in "$MASTER_CERT_FILE" -noout -fingerprint -sha256)" || return 1
+  local paths_match=0
+  if grep -Fxq "UVICORN_SSL_CERTFILE = \"$cert_file\"" "$env_file" &&
+     grep -Fxq "UVICORN_SSL_KEYFILE = \"$key_file\"" "$env_file"; then
+    paths_match=1
+  fi
 
-  backup_file="$(backup_env_file "$env_file")"
-  update_env_value "$env_file" "UVICORN_SSL_CERTFILE" "$cert_file"
-  update_env_value "$env_file" "UVICORN_SSL_KEYFILE" "$key_file"
-  success "$(tr_format config_updated "$env_file")"
-  info "$(tr_format backup_path "$backup_file")"
+  if [[ "${2:-}" != manual && -f "$applied" ]] && ((paths_match)) &&
+     [[ "$(cat "$applied")" == "$fingerprint" ]] &&
+     cmp -s "$MASTER_CERT_FILE" "$cert_file" && cmp -s "$MASTER_KEY_FILE" "$key_file"; then
+    return 0
+  fi
 
-  restart_panel "$panel"
+  # A failed restart must be retried even when the next ACME check skips renewal.
+  rm -f "$applied" || return 1
+  atomic_copy "$MASTER_CERT_FILE" "$cert_file" 0644 || return 1
+  atomic_copy "$MASTER_KEY_FILE" "$key_file" 0600 || return 1
+
+  if (( ! paths_match )); then
+    backup_file="$(backup_env_file "$env_file")" || return 1
+    update_env_value "$env_file" "UVICORN_SSL_CERTFILE" "$cert_file" || return 1
+    update_env_value "$env_file" "UVICORN_SSL_KEYFILE" "$key_file" || return 1
+    success "$(tr_format config_updated "$env_file")"
+    info "$(tr_format backup_path "$backup_file")"
+  fi
+
+  restart_panel "$panel" || return 1
+  printf '%s\n' "$fingerprint" > "$applied" || return 1
+  DEPLOYED=1
 }
 
 deploy_selected_panels() {
@@ -1362,7 +1419,7 @@ deploy_selected_panels() {
   verify_certificate_domains || die "$(tr_text cert_domains_missing)"
 
   for panel in "${selected[@]}"; do
-    if ! deploy_to_panel "$panel"; then
+    if ! deploy_to_panel "$panel" "${1:-}"; then
       failures=$((failures + 1))
     fi
   done
@@ -1431,22 +1488,20 @@ interactive_setup() {
   print_section "5" "5" "$(tr_text section_review)"
   confirm_setup
 
+  finish_setup
+}
+
+finish_setup() {
   print_section "" "" "$(tr_text section_processing)"
-  ensure_dependencies
+  ensure_cron_running
+  install_acme
+  request_certificate setup
   install_self
   write_config
-  install_acme
-
-  if issue_or_check_certificate 0; then
-    :
-  else
-    local rc=$?
-    ((rc == 10)) || return "$rc"
-  fi
-
   install_cron
   install_log_rotation
   remove_legacy_cron
+  deploy_selected_panels || die "$(tr_text acme_deploy_failed)"
   success "$(tr_text setup_complete)"
   send_telegram "✅ ${PROJECT_NAME}: $(tr_format telegram_setup_complete "$(panel_selection_label)")"
   printf '\n'
@@ -1454,46 +1509,29 @@ interactive_setup() {
 }
 
 renew_certificate() {
-  local rc=0
-  local main_domain=""
-
   load_config
   [[ -x "$ACME_BIN" ]] || die "$(tr_text acme_missing): ${ACME_BIN}"
-  ensure_dependencies
-  main_domain="${DOMAINS[0]}"
-  export CF_Token="$CF_TOKEN"
-
-  set +e
-  "$ACME_BIN" --renew -d "$main_domain" --ecc --server letsencrypt
-  rc=$?
-  set -e
-
-  if ((rc == 0)); then
-    success "$(tr_text cert_ready)"
-    return 0
-  fi
-  if ((rc == 2)); then
+  request_certificate "$1"
+  deploy_selected_panels || die "$(tr_text acme_deploy_failed)"
+  if ((DEPLOYED)); then
+    success "$(tr_text renewal_complete)"
+    send_telegram "✅ ${PROJECT_NAME}: $(tr_text renewal_complete)"
+  else
     info "$(tr_text cert_unchanged)"
-    return 0
   fi
-  die "$(tr_format renew_failed "$rc")"
-}
-
-force_renew_certificate() {
-  local main_domain=""
-
-  load_config
-  [[ -x "$ACME_BIN" ]] || die "$(tr_text acme_missing): ${ACME_BIN}"
-  ensure_dependencies
-  main_domain="${DOMAINS[0]}"
-  export CF_Token="$CF_TOKEN"
-  "$ACME_BIN" --renew -d "$main_domain" --ecc --server letsencrypt --force ||
-    die "$(tr_text forced_renew_failed)"
-  success "$(tr_text cert_ready)"
 }
 
 main() {
-  local command="${1:---setup}"
+  local command="${1:-}"
+  if [[ -z "$command" ]]; then
+    if [[ -t 0 && "${WSSL_CRON_RUN:-0}" != 1 ]]; then
+      command=--setup
+    elif [[ -s "$CONFIG_FILE" ]]; then
+      command=--renew
+    else
+      die "$(tr_text interactive_required)"
+    fi
+  fi
 
   case "$command" in
     -h|--help)
@@ -1504,26 +1542,33 @@ main() {
 
   require_root
   trap 'on_unexpected_error "$?" "$LINENO"' ERR
-  if [[ "${WSSL_SKIP_LOCK:-0}" != "1" ]]; then
-    acquire_lock
+  if [[ "$command" == --deploy && "${WSSL_MANAGED_ACME:-0}" == 1 && "${WSSL_SKIP_LOCK:-0}" == 1 ]]; then
+    return 0
   fi
+  if [[ "$command" == --setup || "$command" == --upgrade ]]; then
+    ensure_dependencies
+  fi
+  acquire_lock
 
   case "$command" in
     --setup)
+      [[ "${WSSL_CRON_RUN:-0}" != 1 ]] || die "$(tr_text interactive_required)"
       interactive_setup
       ;;
+    --upgrade)
+      load_config
+      validate_selected_panels
+      finish_setup
+      ;;
     --renew)
-      renew_certificate
+      renew_certificate renew
       ;;
     --force-renew)
-      force_renew_certificate
+      renew_certificate force
       ;;
     --deploy)
       load_config
-      if ! deploy_selected_panels; then
-        trap - ERR
-        return 1
-      fi
+      deploy_selected_panels manual || die "$(tr_text acme_deploy_failed)"
       ;;
     --status)
       show_status
